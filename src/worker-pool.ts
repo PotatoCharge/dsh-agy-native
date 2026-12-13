@@ -21,6 +21,7 @@ import {
   extractReplayMetadata,
   extractSystemPrompt,
   formatHarnessGuidelines,
+  isNativeAudioAgyModel,
   planSessionSync,
   type ImageBytesLoader,
 } from './session-sync.js';
@@ -189,9 +190,11 @@ export interface InFlightTurnUsageState {
   emittedCacheWrite: number;
   emittedReasoning: number;
   emittedSteps: number;
+  heuristicEmittedSteps: number;
   toolBatchCount: number;
   pendingStepUsed?: number;
   lastStepUsed?: number;
+  authoritativeLastStepUsed?: number;
   finalStepObservedUsed?: number;
   compactionDetected?: boolean;
   estimatedPrevTotalTokens?: number;
@@ -206,6 +209,7 @@ export function createInFlightTurnUsageState(): InFlightTurnUsageState {
     emittedCacheWrite: 0,
     emittedReasoning: 0,
     emittedSteps: 0,
+    heuristicEmittedSteps: 0,
     toolBatchCount: 0,
   };
 }
@@ -301,6 +305,34 @@ export function reconcileFinalStepUsage(
   const totalSteps = (turnState?.toolBatchCount ?? 0) + 1;
 
   if (!turnState || totalSteps <= 1) {
+    // Even with zero MCP tool batches, `agy` can execute hidden internal steps (e.g., built-in
+    // `read_file` for native `<hush-audio>` or an internal `CHECKPOINT`) whose cumulative prompt
+    // totals are ~2x the true single-step context window. Anchor to ACP's live `usage_update`
+    // whenever `fullPrompt` spikes >1.35x above the observed single-step prompt.
+    const observedPrompt =
+      turnState?.finalStepObservedUsed && turnState.finalStepObservedUsed > 0
+        ? Math.max(0, Math.round(turnState.finalStepObservedUsed - fullOutput))
+        : undefined;
+    if (
+      observedPrompt !== undefined &&
+      observedPrompt >= 8_000 &&
+      fullPrompt > Math.round(observedPrompt * 1.35)
+    ) {
+      const scale = observedPrompt / fullPrompt;
+      const stepCacheRead = Math.round(fullCacheRead * scale);
+      const stepCacheWrite = Math.round(fullCacheWrite * scale);
+      const stepInput = Math.max(0, observedPrompt - stepCacheRead - stepCacheWrite);
+      return {
+        usage: {
+          ...full,
+          inputTokens: stepInput,
+          cacheReadTokens: stepCacheRead,
+          cacheWriteTokens: stepCacheWrite,
+          totalTokens: observedPrompt + fullOutput,
+        },
+        nextCachedPromptBaseline: observedPrompt,
+      };
+    }
     return {
       usage: full,
       nextCachedPromptBaseline: fullPrompt,
@@ -353,25 +385,37 @@ export function reconcileFinalStepUsage(
         ? Math.min(targetPrompt, Math.round(turnState.lastStepUsed))
         : Math.round(targetPrompt / (missedIntermediateSteps + 1));
   }
-  // If `agy` executed a hidden internal `CHECKPOINT` summarization call during the turn,
-  // `fullPrompt - emittedPrompt` includes that hidden 500k call even though the post-checkpoint
-  // final step ran on a much smaller prompt (`finalObservedPrompt`). Clamp only on genuine
-  // checkpoint cliffs so normal sparse-update turns preserve 100% exact cumulative totals.
+  // If `agy` executed a hidden internal step during the turn (e.g., an internal `CHECKPOINT`
+  // summarization call OR a built-in `read_file` call for `<hush-audio>` that bypasses the MCP
+  // bridge), `fullPrompt - emittedPrompt` includes that hidden step's full context alongside the
+  // final step (~2x context spike). Clamp to the single-step reference when a genuine cliff or
+  // >1.35x hidden-step spike is detected, while preserving 100% exact totals on normal turns.
   const avgEmittedStepPrompt =
     turnState.emittedSteps > 0 ? emittedPrompt / turnState.emittedSteps : 0;
+  const referenceStepCap =
+    finalObservedPrompt !== undefined && finalObservedPrompt > 0
+      ? finalObservedPrompt
+      : turnState.authoritativeLastStepUsed && turnState.authoritativeLastStepUsed > remOutput
+        ? Math.round(turnState.authoritativeLastStepUsed - remOutput)
+        : undefined;
   const checkpointCliff =
     Boolean(turnState.compactionDetected) ||
     (avgEmittedStepPrompt >= 16_000 &&
       finalObservedPrompt !== undefined &&
       finalObservedPrompt > 0 &&
       finalObservedPrompt < Math.floor(avgEmittedStepPrompt * 0.7));
+  const hiddenInternalStepSpike =
+    turnState.heuristicEmittedSteps === 0 &&
+    referenceStepCap !== undefined &&
+    referenceStepCap >= 8_000 &&
+    targetPrompt > Math.round(referenceStepCap * 1.35);
   if (
-    checkpointCliff &&
-    finalObservedPrompt !== undefined &&
-    finalObservedPrompt > 0 &&
-    targetPrompt > Math.round(finalObservedPrompt * 1.25)
+    referenceStepCap !== undefined &&
+    referenceStepCap > 0 &&
+    ((checkpointCliff && targetPrompt > Math.round(referenceStepCap * 1.25)) ||
+      hiddenInternalStepSpike)
   ) {
-    targetPrompt = finalObservedPrompt;
+    targetPrompt = referenceStepCap;
   }
 
   let remInput = Math.max(0, fullInput - turnState.emittedInput);
@@ -660,6 +704,7 @@ export class SessionRuntime {
           if (used > 0 && this.#inFlightTurnUsage) {
             this.#inFlightTurnUsage.pendingStepUsed = used;
             this.#inFlightTurnUsage.lastStepUsed = used;
+            this.#inFlightTurnUsage.authoritativeLastStepUsed = used;
             this.#inFlightTurnUsage.finalStepObservedUsed = used;
           }
         },
@@ -759,6 +804,7 @@ export class SessionRuntime {
               priorSystemPrompt: syncPlan.priorSystemPrompt,
               loadImage: this.#loadImage,
               signal: options.signal,
+              nativeAudioModel: isNativeAudioAgyModel(options.model),
             });
             if (resumed && options.purpose !== 'compaction' && !isEphemeral) {
               const routing = formatHarnessGuidelines(undefined, routingBridgeToolNames ?? false);
@@ -816,6 +862,7 @@ export class SessionRuntime {
                 priorSystemPrompt,
                 loadImage: this.#loadImage,
                 signal: options.signal,
+                nativeAudioModel: isNativeAudioAgyModel(options.model),
               });
               if (options.purpose !== 'compaction') {
                 const routing = formatHarnessGuidelines(
@@ -831,6 +878,7 @@ export class SessionRuntime {
                 bridgeToolNames: routingBridgeToolNames,
                 loadImage: this.#loadImage,
                 signal: options.signal,
+                nativeAudioModel: isNativeAudioAgyModel(options.model),
               });
             }
           }
@@ -1042,6 +1090,9 @@ export class SessionRuntime {
                 turnUsage.emittedCacheWrite += stepUsage.cacheWriteTokens ?? 0;
                 turnUsage.emittedReasoning += stepUsage.reasoningTokens ?? 0;
                 turnUsage.emittedSteps += 1;
+                if (!hasAuthoritativeUsed) {
+                  turnUsage.heuristicEmittedSteps += 1;
+                }
                 yield { type: 'usage', usage: stepUsage };
               }
             }

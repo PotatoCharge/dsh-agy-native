@@ -1233,6 +1233,62 @@ test('estimateIntermediateStepUsage & reconcileFinalStepUsage handle agy mid-tur
   assert.ok(nextCachedPromptBaseline >= 80_000 && nextCachedPromptBaseline <= 95_000);
 });
 
+test('reconcileFinalStepUsage clamps 2x context spikes caused by hidden built-in read_file steps (both multi-step and 0-MCP-tool turns)', () => {
+  // Case A: Multi-step turn with 1 hidden built-in read_file + 2 MCP tool batches + final reply (4 LLM calls total, 2 emitted)
+  const multiState = createInFlightTurnUsageState();
+  let baseline = 350_000;
+  for (const used of [360_000, 365_000]) {
+    multiState.toolBatchCount += 1;
+    const { usage, nextCachedPromptBaseline } = estimateIntermediateStepUsage({
+      stepUsedTokens: used,
+      emittedOutputChars: 800,
+      cachedPromptBaseline: baseline,
+      authoritative: true,
+    });
+    baseline = nextCachedPromptBaseline;
+    multiState.emittedInput += usage.inputTokens;
+    multiState.emittedOutput += usage.outputTokens;
+    multiState.emittedCacheRead += usage.cacheReadTokens ?? 0;
+    multiState.emittedSteps += 1;
+  }
+  multiState.lastStepUsed = 372_000;
+  multiState.finalStepObservedUsed = 375_000;
+  // Cumulative prompt across 4 LLM calls (~1.46M) leaves ~735k (~2x) after subtracting 2 emitted MCP steps (~725k)
+  const { usage: multiFinal, nextCachedPromptBaseline: multiBaseline } = reconcileFinalStepUsage(
+    {
+      inputTokens: 360_000,
+      outputTokens: 2_500,
+      cachedReadTokens: 1_100_000,
+      cachedWriteTokens: 0,
+      totalTokens: 1_462_500,
+    },
+    multiState,
+  );
+  assert.ok(multiFinal);
+  const multiPressure = multiFinal.inputTokens + (multiFinal.cacheReadTokens ?? 0);
+  assert.ok(multiPressure >= 365_000 && multiPressure <= 376_000, `Multi-step final pressure (${multiPressure}) must stay ~373k, never 735k`);
+  assert.ok(multiBaseline >= 365_000 && multiBaseline <= 376_000);
+
+  // Case B: Zero-MCP-tool voice-only turn (1 hidden built-in read_file + direct reply -> totalSteps === 1, cumulative = 2x)
+  const singleState = createInFlightTurnUsageState();
+  singleState.lastStepUsed = 370_000;
+  singleState.finalStepObservedUsed = 370_000;
+  const { usage: singleFinal, nextCachedPromptBaseline: singleBaseline } = reconcileFinalStepUsage(
+    {
+      inputTokens: 360_000,
+      outputTokens: 1_000,
+      cachedReadTokens: 378_000,
+      cachedWriteTokens: 0,
+      totalTokens: 739_000,
+    },
+    singleState,
+  );
+  assert.ok(singleFinal);
+  const singlePressure = singleFinal.inputTokens + (singleFinal.cacheReadTokens ?? 0);
+  assert.ok(singlePressure >= 365_000 && singlePressure <= 371_000, `Voice-only final pressure (${singlePressure}) must stay ~369k, never 738k`);
+  assert.ok(singleBaseline >= 365_000 && singleBaseline <= 371_000);
+});
+
 test('planSessionSync reuses warm and resumable ACP sessions for purpose=compaction with tools intact', () => {
   const toolsFp = computeToolsFingerprint([{ name: 'read', description: 'Read file', parameters: {} }]);
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'First task' }], source: { kind: 'user' } };

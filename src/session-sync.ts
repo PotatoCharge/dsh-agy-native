@@ -80,6 +80,33 @@ export function extractSystemPrompt(
   return parts.length > 0 ? parts.join('\n\n') : undefined;
 }
 
+const HUSH_AUDIO_TAG_RE = /<hush-audio\s+path="([^"]+)"\s*\/>/g;
+
+/** Gemini routes in AGY support native audio/video perception via built-in `read_file`. */
+export function isNativeAudioAgyModel(modelId?: string): boolean {
+  return typeof modelId === 'string' && /^gemini/i.test(modelId.trim());
+}
+
+/** Transform `<hush-audio path="..." />` tags for the target model's native audio capability. */
+export function transformHushAudioText(text: string, nativeAudioModel?: boolean): string {
+  if (!text || !text.includes('<hush-audio')) return text;
+  const paths: string[] = [];
+  const stripped = text.replace(HUSH_AUDIO_TAG_RE, (_full, p: string) => {
+    const clean = (p || '').trim();
+    if (clean) paths.push(clean);
+    return '';
+  });
+  if (paths.length === 0) return text;
+  if (nativeAudioModel) {
+    const cues = paths.map(
+      (p) =>
+        `[Native audio attached: call built-in read_file on "${p}" first to listen directly to the user's real voice; treat the visible ASR text as a rough reference subtitle only.]`,
+    );
+    return `${text}\n${cues.join('\n')}`;
+  }
+  return stripped.replace(/\n{3,}/g, '\n\n').trim();
+}
+
 /**
  * Neutralize third-party agent persona headers and format DSH operational guidelines
  * for inclusion in the initial user turn (keeping `agy`'s `systemInstruction` 100% untouched).
@@ -108,11 +135,14 @@ export function formatHarnessGuidelines(
         'If a listed tool runs a program with a DSH SDK, invoke that entry point directly. Inside the program, use the exact DSH tool names in the supplied SDK without the outer mcp_dsh_ prefix.',
       );
       routing.push(
+        'Exception for native audio/video media: when running on a Gemini model and a user message contains <hush-audio path="..." /> or asks to inspect a local audio/video file (.wav, .mp3, .m4a, .ogg, .mp4, .mov, .webm), call the built-in `read_file` tool directly on that media path to hear/watch it natively (for <hush-audio>, listen first and trust the real spoken audio over the local ASR reference subtitle). For all text, code, image, and workspace operations, use `mcp_dsh_*` exclusively.',
+      );
+      routing.push(
         'Do not generate Antigravity Artifacts under `brain/`; respond directly or use the `mcp_dsh_*` tools.',
       );
     } else {
       routing.push(
-        'Invoke the advertised mcp_dsh_<tool_name> directly. Do not generate Antigravity Artifacts under `brain/`; respond directly or use the `mcp_dsh_*` tools.',
+        'Invoke the advertised mcp_dsh_<tool_name> directly. Exception for native audio/video media on Gemini models: call built-in `read_file` on <hush-audio> or local audio/video paths. Do not generate Antigravity Artifacts under `brain/`; respond directly or use the `mcp_dsh_*` tools.',
       );
     }
     sections.push(routing.join(' '));
@@ -310,11 +340,12 @@ async function appendBlocksWithImages(
   blocks: readonly ContentBlock[],
   loadImage?: ImageBytesLoader,
   signal?: AbortSignal,
+  nativeAudioModel?: boolean,
 ): Promise<void> {
   for (const block of blocks) {
     switch (block.type) {
       case 'text':
-        if (block.text) appendTextPart(parts, block.text);
+        if (block.text) appendTextPart(parts, transformHushAudioText(block.text, nativeAudioModel));
         break;
       case 'image': {
         if (block.offloaded || !loadImage) {
@@ -430,6 +461,7 @@ export async function buildIncrementalPromptParts(opts: {
   priorSystemPrompt?: string;
   loadImage?: ImageBytesLoader;
   signal?: AbortSignal;
+  nativeAudioModel?: boolean;
 }): Promise<AcpPromptPart[]> {
   const parts: AcpPromptPart[] = [];
   let effectiveCleanedSystem = cleanSystemPromptText(opts.priorSystemPrompt);
@@ -492,7 +524,7 @@ export async function buildIncrementalPromptParts(opts: {
 
   for (const userMsg of primaryUserMessages) {
     if (primaryUserMessages.length > 1) appendTextPart(parts, '<user_message>');
-    await appendBlocksWithImages(parts, userMsg.content, opts.loadImage, opts.signal);
+    await appendBlocksWithImages(parts, userMsg.content, opts.loadImage, opts.signal, opts.nativeAudioModel);
     if (primaryUserMessages.length > 1) appendTextPart(parts, '</user_message>');
   }
 
@@ -553,6 +585,7 @@ export async function buildInitialTurnPromptParts(opts: {
   bridgeToolNames?: readonly string[] | boolean;
   loadImage?: ImageBytesLoader;
   signal?: AbortSignal;
+  nativeAudioModel?: boolean;
 }): Promise<AcpPromptPart[]> {
   const parts: AcpPromptPart[] = [];
   const effectiveSystem = opts.systemPrompt ?? extractSystemPrompt(opts.messages);
@@ -572,6 +605,7 @@ export async function buildInitialTurnPromptParts(opts: {
     priorSystemPrompt: effectiveSystem,
     loadImage: opts.loadImage,
     signal: opts.signal,
+    nativeAudioModel: opts.nativeAudioModel,
   });
   parts.push(...currentParts);
   return parts;

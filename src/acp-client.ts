@@ -18,6 +18,23 @@ import type {
 
 const MAX_NDJSON_LINE_BYTES = 32 * 1024 * 1024; // 32 MiB (avoids 256 KiB model-catalog overflow)
 const MAX_STDERR_TAIL_CHARS = 4096;
+const NATIVE_MEDIA_READ_EXT_RE = /\.(?:wav|mp3|m4a|ogg|flac|aac|opus|webm|mp4|mov|mkv|avi)$/i;
+
+/** Strictly whitelist AGY's built-in `read_file` ONLY for native audio/video media files. */
+export function isAllowedNativeMediaRead(
+  toolName?: string,
+  rawInput?: Record<string, unknown>,
+): boolean {
+  if (toolName !== 'read_file' || !rawInput || typeof rawInput !== 'object') return false;
+  const candidate =
+    (typeof rawInput.Path === 'string' && rawInput.Path) ||
+    (typeof rawInput.path === 'string' && rawInput.path) ||
+    (typeof rawInput.file_path === 'string' && rawInput.file_path) ||
+    '';
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.includes('\0')) return false;
+  return NATIVE_MEDIA_READ_EXT_RE.test(trimmed);
+}
 
 /**
  * Matches in-band upstream API failure banners emitted by `agy`'s internal `run.go` retry loop,
@@ -252,7 +269,7 @@ export class AcpWorkerClient {
     const mcpServers = hasTools && opts.endpoint ? [opts.endpoint.toAcpMcpServerConfig()] : [];
 
     const antigravityMeta: Record<string, unknown> = {
-      enabledTools: [],
+      enabledTools: ['read_file'],
       eagerMcpServers: hasTools ? [MCP_SERVER_NAME] : [],
     };
 
@@ -300,7 +317,7 @@ export class AcpWorkerClient {
     const mcpServers = hasTools && opts.endpoint ? [opts.endpoint.toAcpMcpServerConfig()] : [];
 
     const antigravityMeta: Record<string, unknown> = {
-      enabledTools: [],
+      enabledTools: ['read_file'],
       eagerMcpServers: hasTools ? [MCP_SERVER_NAME] : [],
     };
 
@@ -453,7 +470,7 @@ export class AcpWorkerClient {
         session?.endpoint?.isAllowedPermissionRequest(
           params.toolCall?.name,
           params.toolCall?.rawInput,
-        ),
+        ) || isAllowedNativeMediaRead(params.toolCall?.name, params.toolCall?.rawInput),
       );
       const desiredKind = allowed ? 'allow_once' : 'reject_once';
       const selected = params.options?.find((opt) => opt.kind === desiredKind);
