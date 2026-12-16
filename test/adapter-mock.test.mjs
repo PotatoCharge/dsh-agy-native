@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AgyAcpAdapter, resolveAgyAcpConfig } from '../dist/core.js';
+import { AgyAcpAdapter, AgyModelCatalog, AgyWorkerSlot, LoopbackMcpBridge, resolveAgyAcpConfig } from '../dist/core.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
@@ -801,6 +801,70 @@ function assistant(chunks) {
     source: { replayState: chunks.find(c => c.type === 'finish').replayState },
   };
 }
+
+test('issue #5: fresh, warm and resumed requests use only advertised IDs', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-model-'));
+  const cfg = resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, cacheDir: dir, workingDirectory: dir });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+  t.after(async () => {
+    await adapter.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const log = () => fs.readFileSync(path.join(dir, 'rpc.log'), 'utf8');
+  const models = path.join(dir, 'catalog.json');
+  const turn = (messages, model = 'gemini-4-carbon') => collectChunks(adapter.stream({
+    provider: 'agy-acp', sessionId: 'cold', model, reasoningEffort: 'medium', messages,
+  }));
+  fs.writeFileSync(models, JSON.stringify([{ modelId: 'gemini-4-carbon', name: 'Carbon' }]));
+  const start = user('hello');
+  const reply = assistant(await turn([start]));
+  assert.equal(log().match(/session\/new/g)?.length, 1);
+  assert.match(log(), /session\/set_model:gemini-4-carbon\n/);
+  const history = [start, reply, user('continue')];
+  const second = assistant(await turn(history));
+  assert.equal(log().match(/session\/set_model/g)?.length, 1);
+  assert.equal(log().match(/session\/new/g)?.length, 1);
+  await adapter.dispose();
+  adapter.catalog.update([]);
+  const resumed = [...history, second, user('resume')];
+  await turn(resumed);
+  assert.match(log(), /session\/load:[\s\S]*session\/new:[\s\S]*session\/set_model:gemini-4-carbon\n/);
+  assert.doesNotMatch(log(), /carbon-medium/);
+  fs.writeFileSync(models, '[]');
+  for (const cached of [true, false]) {
+    if (!cached) adapter.catalog.update([]);
+    const prior = log();
+    await assert.rejects(turn([user('restart')]), /empty model catalog/);
+    const calls = log().slice(prior.length);
+    assert.equal(calls.match(/session\/new/g)?.length, 1);
+    assert.doesNotMatch(calls, /session\/(set_model|prompt)/);
+  }
+});
+
+test('issue #5: direct slot rejects unavailable warm switch before sending RPCs', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-slot-'));
+  const cfg = resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, cacheDir: dir, workingDirectory: dir });
+  const catalog = new AgyModelCatalog(dir);
+  const mcpBridge = new LoopbackMcpBridge();
+  const slot = new AgyWorkerSlot({ id: 'direct', getConfig: () => cfg, catalog, mcpBridge });
+  t.after(async () => {
+    await slot.dispose();
+    await mcpBridge.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify([{ modelId: 'gemini-4-carbon', name: 'Carbon' }]));
+  const log = () => fs.readFileSync(path.join(dir, 'rpc.log'), 'utf8');
+  const turn = (messages, model) => collectChunks(slot.streamTurn({
+    provider: 'agy-acp', sessionId: 'direct', model, reasoningEffort: 'medium', messages,
+  }));
+  const first = user('hello');
+  const reply = assistant(await turn([first], 'gemini-4-carbon'));
+  const prior = log();
+  assert.equal(prior.match(/session\/new/g)?.length, 1);
+  assert.match(prior, /session\/set_model:gemini-4-carbon\n/);
+  await assert.rejects(turn([first, reply, user('switch')], 'unlisted'), /not available/);
+  assert.doesNotMatch(log().slice(prior.length), /session\/(new|load|set_model|prompt)/);
+});
 
 function muxFixture(t, idleTtlMs = 0) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mux-'));

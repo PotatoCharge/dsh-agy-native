@@ -281,10 +281,12 @@ export class AgyModelCatalog {
     const rawMatch = this.#snapshot?.rawModels.find((m) => m.modelId === model);
     if (rawMatch) return rawMatch.modelId;
 
-    // Fallback synthesis when catalog hasn't been populated yet or unlisted model requested
-    if (reasoningEffort && !EFFORT_SUFFIX_RE.test(model)) {
+    // Only synthesize `${model}-${effort}` when the catalog is loaded and actually
+    // advertises that raw ID. When the catalog has not been populated yet, return
+    // the base model ID so callers can re-resolve once the catalog is loaded.
+    if (this.#snapshot && reasoningEffort && !EFFORT_SUFFIX_RE.test(model)) {
       const candidate = `${model}-${reasoningEffort.toLowerCase()}`;
-      if (!this.#snapshot || this.#snapshot.rawModels.some((m) => m.modelId === candidate)) {
+      if (this.#snapshot.rawModels.some((m) => m.modelId === candidate)) {
         return candidate;
       }
     }

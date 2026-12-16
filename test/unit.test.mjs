@@ -96,14 +96,20 @@ test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cac
     assert.equal(hydrogen.defaultEffort, 'high');
 
     const catalog = new AgyModelCatalog(tmpDir);
+    // Before catalog is populated, do not blindly synthesize `${model}-${effort}` suffixes.
+    assert.equal(catalog.resolveRawModelId('gemini-4-carbon', 'medium'), 'gemini-4-carbon');
+    assert.equal(catalog.resolveRawModelId('gemini-pro-orchestrator', 'medium'), 'gemini-pro-orchestrator');
+
     catalog.update(rawModels, { name: 'Google AI Ultra', id: 'ultra' });
 
     assert.equal(catalog.resolveRawModelId('gemini-4-hydrogen', 'xhigh'), 'gemini-4-hydrogen-xhigh');
     assert.equal(catalog.resolveRawModelId('gemini-4-hydrogen', 'max'), 'gemini-4-hydrogen-max');
     assert.equal(catalog.resolveRawModelId('gemini-4-hydrogen', 'extra'), 'gemini-4-hydrogen-extra');
     assert.equal(catalog.resolveRawModelId('gemini-4-carbon'), 'gemini-4-carbon-medium');
+    assert.equal(catalog.resolveRawModelId('gemini-4-carbon', 'xhigh'), 'gemini-4-carbon-medium');
     assert.equal(catalog.resolveRawModelId('gemini-4-carbon-high'), 'gemini-4-carbon-high');
     assert.equal(catalog.resolveRawModelId('gemini-pro-orchestrator'), 'gemini-pro-orchestrator');
+    assert.equal(catalog.resolveRawModelId('gemini-pro-orchestrator', 'medium'), 'gemini-pro-orchestrator');
     assert.equal(catalog.resolveRawModelId('gpt-oss-120b-medium'), 'gpt-oss-120b-medium');
 
     const resolvedCarbon = catalog.toResolvedModelInfo('agy-acp', 'gemini-4-carbon');

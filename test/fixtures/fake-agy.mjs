@@ -149,6 +149,9 @@ rl.on('line', async (line) => {
     return;
   }
 
+  if (msg.method?.startsWith('session/') && fs.existsSync('catalog.json')) {
+    fs.appendFileSync('rpc.log', `${msg.method}:${msg.params?.modelId ?? ''}\n`);
+  }
   if (msg.method === 'session/new') {
     const meta = msg.params?._meta?.antigravity ?? {};
     if (msg.params.mcpServers?.length && !process.argv.includes('--process-per-session')) {
@@ -184,7 +187,7 @@ rl.on('line', async (line) => {
         sessionId,
         models: {
           currentModelId: 'gemini-4-carbon-medium',
-          availableModels: [
+          availableModels: fs.existsSync('catalog.json') ? JSON.parse(fs.readFileSync('catalog.json', 'utf8')) : [
             { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
             { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
             { modelId: 'gemini-4-hydrogen-xhigh', name: 'Gemini 4 Hydrogen (XHigh)' },

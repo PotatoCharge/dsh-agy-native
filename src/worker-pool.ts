@@ -5,7 +5,7 @@ import type {
   StreamChunk,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm';
-import { AcpWorkerClient, type AcpAgentCapabilitiesSummary, type AcpStreamCallbacks } from './acp-client.js';
+import { AcpWorkerClient, type AcpAgentCapabilitiesSummary, type AcpNewSessionResult, type AcpStreamCallbacks } from './acp-client.js';
 import { resolveAgyBinary, supportsProcessPerSession } from './binary.js';
 import type { AgyModelCatalog } from './catalog.js';
 import {
@@ -590,13 +590,7 @@ export class SessionRuntime {
     const cfg = this.#getConfig();
     const client = await this.#ensureClient(cfg);
     const caps = await client.start();
-    if (!this.#catalog.snapshot) {
-      const sess = await client.createSession({ cwd: cfg.workingDirectory });
-      if (sess.availableModels.length > 0) {
-        this.#catalog.update(sess.availableModels, sess.tier);
-      }
-      await client.closeSession(sess.sessionId);
-    }
+    await this.#ensureCatalog(client, cfg);
     this.#scheduleIdleTimer(cfg.idleTtlMs);
     return caps;
   }
@@ -617,10 +611,8 @@ export class SessionRuntime {
     this.#lastUsedAt = now;
 
     const cfg = this.#getConfig();
-    let targetRawModelId = this.#catalog.resolveRawModelId(
-      options.model,
-      options.reasoningEffort,
-    );
+    // A pending tool continuation belongs to the model that started the prompt.
+    let targetRawModelId: string;
     const toolsFp = computeToolsFingerprint(options.tools);
     const systemPrompt = extractSystemPrompt(options.messages, options.system);
 
@@ -682,6 +674,7 @@ export class SessionRuntime {
           }
           await client.loadSession({ sessionId: reloadSessionId, endpoint, cwd: cfg.workingDirectory });
           this.#activeAcpSessionId = reloadSessionId;
+          this.#activeRawModelId = undefined;
           resumed = true;
         } catch {
           // Even a timed-out load may have received the URL. Revoke it before trajectory rebuild.
@@ -726,6 +719,8 @@ export class SessionRuntime {
       let delivered = false;
       try {
         if (syncPlan.kind === 'resolve-pending-tools' && this.#inFlightPrompt) {
+          if (!this.#activeRawModelId) throw new Error('Missing active model for pending prompt');
+          targetRawModelId = this.#activeRawModelId;
           client.setStreamCallbacks(this.#activeAcpSessionId!, callbacks);
           this.#attachPromptCompletion(this.#inFlightPrompt, queue);
           let resolvedChars = 0;
@@ -778,15 +773,13 @@ export class SessionRuntime {
           };
 
           let promptParts: AcpPromptPart[] | undefined;
-          if (
-            (syncPlan.kind === 'warm-incremental' && this.#activeAcpSessionId) ||
-            (syncPlan.kind === 'resume-incremental' && resumed && this.#activeAcpSessionId)
-          ) {
-            if (resumed || this.#activeRawModelId !== targetRawModelId) {
-              await client.setModel(this.#activeAcpSessionId, targetRawModelId);
-              this.#activeRawModelId = targetRawModelId;
-            }
-            restoreBaselineFromAnchor(this.#activeAcpSessionId);
+          const incremental = this.#activeAcpSessionId && (
+            syncPlan.kind === 'warm-incremental' || (syncPlan.kind === 'resume-incremental' && resumed)
+          );
+          const fresh = incremental ? undefined : await this.#openFreshSession(client, endpoint, cfg);
+          targetRawModelId = await this.#selectModel(client, options, cfg, fresh);
+          if (incremental) {
+            restoreBaselineFromAnchor(this.#activeAcpSessionId!);
             let effectiveTail = syncPlan.tailMessages;
             if (
               syncPlan.kind === 'resume-incremental' &&
@@ -811,7 +804,6 @@ export class SessionRuntime {
               if (routing) promptParts.unshift({ type: 'text', text: routing });
             }
           } else {
-            targetRawModelId = await this.#openFreshSession(client, endpoint, options, cfg);
             const split = splitMessagesForTrajectorySync(options.messages);
             const convertedSteps = split.hasPriorTurns
               ? convertDshMessagesToAgySteps({
@@ -1282,9 +1274,8 @@ export class SessionRuntime {
   async #openFreshSession(
     client: AcpWorkerClient,
     endpoint: McpSessionEndpoint,
-    options: Pick<GenerateOptions<string>, 'model' | 'reasoningEffort'>,
     cfg: ResolvedAgyAcpConfig,
-  ): Promise<string> {
+  ): Promise<AcpNewSessionResult> {
     if (this.#activeAcpSessionId) {
       await client.closeSession(this.#activeAcpSessionId);
       this.#clearActiveSessionState();
@@ -1296,28 +1287,44 @@ export class SessionRuntime {
     });
 
     this.#activeAcpSessionId = created.sessionId;
-    if (created.availableModels.length > 0) {
-      this.#catalog.update(created.availableModels, created.tier);
+    this.#activeRawModelId = created.currentModelId;
+    return created;
+  }
+
+  async #ensureCatalog(client: AcpWorkerClient, cfg: ResolvedAgyAcpConfig): Promise<void> {
+    if (this.#catalog.snapshot?.rawModels.length) return;
+    const probe = await client.createSession({ cwd: cfg.workingDirectory });
+    try {
+      if (probe.availableModels.length) this.#catalog.update(probe.availableModels, probe.tier);
+    } finally {
+      await client.closeSession(probe.sessionId);
     }
+  }
 
-    const targetRawModelId = this.#catalog.resolveRawModelId(
-      options.model,
-      options.reasoningEffort,
-    );
-
-    const modelAvailable =
-      created.availableModels.length === 0 ||
-      created.availableModels.some((m) => m.modelId === targetRawModelId);
-    if (!modelAvailable) {
+  async #selectModel(
+    client: AcpWorkerClient,
+    options: Pick<GenerateOptions<string>, 'model' | 'reasoningEffort'>,
+    cfg: ResolvedAgyAcpConfig,
+    fresh?: AcpNewSessionResult,
+  ): Promise<string> {
+    const sessionId = this.#activeAcpSessionId;
+    if (!sessionId) throw new Error('Cannot select a model without an active ACP session');
+    // Fresh data overrides the shared cache, even if empty. Never probe twice.
+    if (fresh) this.#catalog.update(fresh.availableModels, fresh.tier);
+    else await this.#ensureCatalog(client, cfg);
+    const snapshot = this.#catalog.snapshot;
+    if (!snapshot?.rawModels.length) {
+      throw new Error('dsh-agy-native: agy returned an empty model catalog; cannot verify the requested model.');
+    }
+    const targetRawModelId = this.#catalog.resolveRawModelId(options.model, options.reasoningEffort);
+    if (!snapshot.rawModels.some((m) => m.modelId === targetRawModelId)) {
       throw new Error(
-        `dsh-agy-native: model '${targetRawModelId}' is not available on this Google subscription (${created.tier?.name ?? 'unknown tier'}). Available: ${created.availableModels.map((m) => m.modelId).join(', ')}`,
+        `dsh-agy-native: model '${targetRawModelId}' is not available on this Google subscription (${snapshot.tier?.name ?? 'unknown tier'}). Available: ${snapshot.rawModels.map((m) => m.modelId).join(', ')}`,
       );
     }
-
-    if (created.currentModelId !== targetRawModelId) {
-      await client.setModel(created.sessionId, targetRawModelId);
+    if (this.#activeRawModelId !== targetRawModelId) {
+      await client.setModel(sessionId, targetRawModelId);
     }
-
     this.#activeRawModelId = targetRawModelId;
     return targetRawModelId;
   }
@@ -1423,7 +1430,7 @@ export class AgyWorkerPool {
   }
 
   async ensureCatalogLoaded(): Promise<void> {
-    if (this.#opts.catalog.snapshot) return;
+    if (this.#opts.catalog.snapshot?.rawModels.length) return;
     return this.#probe ??= this.#probeCatalog().finally(() => { this.#probe = undefined; });
   }
 
@@ -1438,7 +1445,6 @@ export class AgyWorkerPool {
 
   async *stream(options: GenerateOptions<string>): AsyncGenerator<StreamChunk> {
     if (options.signal?.aborted) throw options.signal.reason;
-    await this.ensureCatalogLoaded();
     const existingSlot = options.sessionId
       ? this.#sessions.get(String(options.sessionId))
       : undefined;
