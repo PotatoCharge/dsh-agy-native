@@ -325,6 +325,15 @@ function hasMutatedHistoryPrefix(
   return false;
 }
 
+// agy ACP 1.6.0 scans even passive context for standalone commands and appends
+// them to the user's request (#7). Quote only known names, never arbitrary paths.
+function quoteContextCommands(text: string): string {
+  return text.replace(
+    /(?<!\S)\/(?:goal|compact|schedule|browser|plan|grill-me|teamwork|learn|boost|agy-customizations|antigravity-guide|run-workflow|swarm|usage)(?!\S)/g,
+    '`$&`',
+  );
+}
+
 function appendTextPart(parts: AcpPromptPart[], text: string): void {
   if (!text) return;
   const last = parts[parts.length - 1];
@@ -522,6 +531,11 @@ export async function buildIncrementalPromptParts(opts: {
     appendTextPart(parts, `<runtime_context>\n${ambientSnapshots.join('\n\n')}\n</runtime_context>`);
   }
 
+  // Protect injected text before appendTextPart can merge it with user input.
+  for (const part of parts) {
+    if (part.type === 'text') part.text = quoteContextCommands(part.text);
+  }
+
   for (const userMsg of primaryUserMessages) {
     if (primaryUserMessages.length > 1) appendTextPart(parts, '<user_message>');
     await appendBlocksWithImages(parts, userMsg.content, opts.loadImage, opts.signal, opts.nativeAudioModel);
@@ -591,7 +605,7 @@ export async function buildInitialTurnPromptParts(opts: {
   const effectiveSystem = opts.systemPrompt ?? extractSystemPrompt(opts.messages);
   const guidelines = formatHarnessGuidelines(effectiveSystem, opts.bridgeToolNames ?? false);
   if (guidelines) {
-    appendTextPart(parts, guidelines);
+    appendTextPart(parts, quoteContextCommands(guidelines));
   }
 
   const nonSystem = opts.messages.filter((m) => m.role !== 'system');

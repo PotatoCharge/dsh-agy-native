@@ -45,6 +45,28 @@ import {
   truncateUtf8Middle,
 } from '../dist/core.js';
 
+test('#7 quotes bare ACP commands only in injected context, before merging user input', async () => {
+  const message = (role, text, kind = role) => ({ role, source: { kind }, content: [{ type: 'text', text }] });
+  const request = 'Discuss /compact and /plan now';
+  const user = message('user', request);
+  const unchanged = '`/compact` https://example.org/plan /plan/docs /usr/local /compact-more /unknown';
+  const initial = await buildInitialTurnPromptParts({
+    systemPrompt: `Example: + /compact /plan\n${unchanged}`,
+    messages: [user],
+  });
+  assert.ok(initial[0].text.includes('Example: + `/compact` `/plan`\n' + unchanged));
+  assert.equal(initial.at(-1).text, request);
+  const incremental = await buildIncrementalPromptParts({
+    tailMessages: [message('system', '/compact'), message('developer', 'try /grill-me'),
+      message('user', 'note: /usage', 'runtime-context'), user],
+  });
+  const text = incremental.map(p => p.text).join('\n');
+  assert.ok(text.includes('<workspace_guidelines_update>\n`/compact`\n'));
+  assert.ok(text.includes('try `/grill-me`'));
+  assert.ok(text.includes('note: `/usage`'));
+  assert.ok(text.endsWith(request));
+});
+
 test('createSanitizedAgyEnv strips ambient API keys to preserve subscription OAuth', () => {
   const dirty = {
     PATH: '/usr/bin',
