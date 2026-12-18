@@ -180,6 +180,7 @@ function tierBadge(tier?: AcpSubscriptionTier): LlmModelBadge | undefined {
 
 export interface AgyModelCatalogOptions {
   cacheDir?: string;
+  memoryOnly?: boolean;
   getMaxContextWindow?: () => number;
 }
 
@@ -197,6 +198,7 @@ export class AgyModelCatalog {
     this.#getMaxContextWindow =
       (typeof opts === 'object' && opts?.getMaxContextWindow) ||
       (() => AGY_PRE_CHECKPOINT_CONTEXT_CAP);
+    if (typeof opts === 'object' && opts?.memoryOnly) return;
     const baseDir = cacheDir ?? path.join(os.homedir(), '.dsh', 'cache');
     this.#cacheFilePath = path.join(baseDir, 'dsh-agy-native-catalog.json');
     this.#loadFromDisk();

@@ -10,6 +10,12 @@
 
 ---
 
+## Issue #6 test branch: follow the official CLI login
+
+Enable `followCliAccount` in plugin settings (off by default; tested with `agy 1.6.0` Google OAuth). Finish running tasks, switch accounts in the official CLI, verify with `agy login --status`, then refresh models and start a **new chat**. No DSH restart between switches. [Installation and test steps in Chinese](./README.zh-CN.md).
+
+The plugin checks status on demand, not in the background. This can add network latency. It never switches accounts or retries a failed prompt for you. After an outage, restore CLI connectivity and retry. Catalogs stay in memory. A SHA-256 digest of the login identifier is stored in replay metadata; treat it as pseudonymous, not anonymous. AGY replays marked with a different identity or missing a marker are rejected in follow mode. Plain history without replay metadata cannot be attributed; this is not a multi-tenant security boundary. Do not switch mid-task. Disabling the option also disables replay checks.
+
 ## Why `dsh-agy-native`?
 
 Third-party OAuth proxies that impersonate Antigravity clients directly against Google's internal `v1internal` endpoints face active prompt-fingerprint detection (`429 RESOURCE_EXHAUSTED` -> `403 TOS_VIOLATION` two-strike account bans). Meanwhile, naive CLI wrappers (`agy -p`) hide tool execution from DeepSeek Harness, breaking DSH approvals, subagents, and context orchestrators.

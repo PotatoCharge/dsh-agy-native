@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { DatabaseSync } from 'node:sqlite';
 
 function initFakeTrajectoryDb(sessionId) {
   const stateDir = process.env.AGY_STATE_DIR?.trim();
@@ -90,6 +89,36 @@ if (process.argv.includes('--help')) {
   process.exit(0);
 }
 
+// Account tests change the CLI login between calls. An ACP process keeps the
+// identity and catalog it started with, even after the next CLI login.
+const account = fs.existsSync('fake-account.json')
+  ? JSON.parse(fs.readFileSync('fake-account.json', 'utf8')) : undefined;
+function trace(method, params) {
+  if (!account) return;
+  fs.appendFileSync('account-trace.jsonl', JSON.stringify({
+    pid: process.pid, identity: account.identity, method,
+    sessionId: params?.sessionId, modelId: params?.modelId,
+  }) + '\n');
+}
+
+if (process.argv[2] === 'login') {
+  if (!account || process.argv[3] !== '--status' || process.argv.length !== 4) process.exit(2);
+  trace('login --status');
+  if (account.delay) await new Promise(resolve => setTimeout(resolve, account.delay));
+  if (account.identity === 'logout') {
+    console.error("Error: not signed in; run 'agy login' to sign in");
+    process.exit(1);
+  }
+  if (account.identity === 'network') {
+    console.error('Error: network failure while checking alpha@example.test');
+    process.exit(1);
+  }
+  console.log(`Signed in as ${account.identity}@example.test (Google OAuth).`);
+  process.exit(0);
+}
+
+// Avoid SQLite diagnostics on the login command's stderr.
+const { DatabaseSync } = await import('node:sqlite');
 const rl = createInterface({ input: process.stdin });
 const sessions = new Map();
 const createdInThisProcess = new Set();
@@ -128,6 +157,7 @@ function permission(sessionId, name) {
 rl.on('line', async (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  trace(msg.method, msg.params);
   if (permissions.has(msg.id)) {
     permissions.get(msg.id)(msg.result.outcome.optionId);
     permissions.delete(msg.id);
@@ -186,17 +216,17 @@ rl.on('line', async (line) => {
       result: {
         sessionId,
         models: {
-          currentModelId: 'gemini-4-carbon-medium',
-          availableModels: fs.existsSync('catalog.json') ? JSON.parse(fs.readFileSync('catalog.json', 'utf8')) : [
+          currentModelId: account?.models[0].modelId ?? 'gemini-4-carbon-medium',
+          availableModels: account?.models ?? (fs.existsSync('catalog.json') ? JSON.parse(fs.readFileSync('catalog.json', 'utf8')) : [
             { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
             { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
             { modelId: 'gemini-4-hydrogen-xhigh', name: 'Gemini 4 Hydrogen (XHigh)' },
             { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
-          ],
+          ]),
         },
         _meta: {
           antigravity: {
-            tier: { name: 'Google AI Ultra', id: 'ultra-tier' },
+            tier: account?.tier ?? { name: 'Google AI Ultra', id: 'ultra-tier' },
           },
         },
       },
@@ -368,6 +398,15 @@ rl.on('line', async (line) => {
       }
       appendFakeDbStep(sessionId, 132, 6, Buffer.from('canceled-step7', 'utf8'));
       send({ id: msg.id, result: { stopReason: 'cancelled' } });
+      return;
+    }
+
+    if (account && textJoined.includes('EXPIRED_LOGIN')) {
+      send({ method: 'session/update', params: { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '⚠ UNAUTHENTICATED (code 401): expired' },
+      } } });
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
       return;
     }
 

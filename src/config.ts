@@ -25,6 +25,10 @@ export const Config = z.object({
     .default('')
     .volatile()
     .description('Optional explicit path to the official `agy` binary. Leave empty for auto-discovery (~/.local/bin/agy or PATH).'),
+  followCliAccount: z
+    .boolean()
+    .default(false)
+    .description('Experimental: check agy login --status before requests. Switch in the official CLI, then start a new chat. Requires agy 1.6.0 with Google OAuth.'),
   workingDirectory: z
     .string()
     .default('')
@@ -136,6 +140,7 @@ export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpCo
     providerId,
     providerName,
     agyPath,
+    followCliAccount: plain.followCliAccount === true,
     workingDirectory,
     idleTtlMs,
     batchWindowMs,

@@ -522,6 +522,8 @@ export class SessionRuntime {
   readonly #getConfig: () => ResolvedAgyAcpConfig;
   readonly #mcpBridge: LoopbackMcpBridge;
   readonly #catalog: AgyModelCatalog;
+  readonly #accountKey?: string;
+  readonly #assertCurrent?: () => void;
   readonly #loadImage?: ImageBytesLoader;
 
   readonly #transport: SharedTransport;
@@ -549,6 +551,8 @@ export class SessionRuntime {
     getConfig: () => ResolvedAgyAcpConfig;
     mcpBridge: LoopbackMcpBridge;
     catalog: AgyModelCatalog;
+    accountKey?: string;
+    assertCurrent?: () => void;
     loadImage?: ImageBytesLoader;
   }) {
     this.id = opts.id;
@@ -558,6 +562,8 @@ export class SessionRuntime {
     this.#getConfig = opts.getConfig;
     this.#mcpBridge = opts.mcpBridge;
     this.#catalog = opts.catalog;
+    this.#accountKey = opts.accountKey;
+    this.#assertCurrent = opts.assertCurrent;
     this.#loadImage = opts.loadImage;
   }
 
@@ -734,6 +740,7 @@ export class SessionRuntime {
             for (const item of content) {
               resolvedChars += item.type === 'text' ? item.text.length : 1024;
             }
+            this.#assertCurrent?.();
             endpoint.resolveToolCall(res.toolCallId, {
               content,
               isError: res.isError,
@@ -881,6 +888,7 @@ export class SessionRuntime {
           this.#inFlightTurnUsage = turnUsage;
           if (options.signal?.aborted) throw options.signal.reason;
           client.setStreamCallbacks(this.#activeAcpSessionId!, callbacks);
+          this.#assertCurrent?.();
           const promptPromise = client.prompt(
             this.#activeAcpSessionId!,
             promptParts,
@@ -938,6 +946,7 @@ export class SessionRuntime {
           );
           const meta: AgyReplayMetadata = {
             version: 1,
+            ...(this.#accountKey ? { accountKey: this.#accountKey } : {}),
             dshSessionId: options.sessionId,
             acpSessionId: this.#activeAcpSessionId ?? '',
             rawModelId: targetRawModelId,
@@ -1120,6 +1129,7 @@ export class SessionRuntime {
             // user-visible reply. Automatically nudge the exact same warm ACP session to emit the
             // actual final answer before closing the turn.
             const canContinueEmptyOutput =
+              !this.#accountKey &&
               !hasVisibleText &&
               ev.response.stopReason !== 'max_tokens' &&
               ev.response.stopReason !== 'cancelled' &&
@@ -1411,6 +1421,9 @@ export class SessionRuntime {
 }
 
 interface AgyPoolOptions {
+  beforeQueuedTurn?: () => Promise<void>;
+  assertCurrent?: () => void;
+  accountKey?: string;
   getConfig: () => ResolvedAgyAcpConfig;
   mcpBridge: LoopbackMcpBridge;
   catalog: AgyModelCatalog;
@@ -1443,7 +1456,7 @@ export class AgyWorkerPool {
     }
   }
 
-  async *stream(options: GenerateOptions<string>): AsyncGenerator<StreamChunk> {
+  async *stream(options: GenerateOptions<string>, overlapped = false): AsyncGenerator<StreamChunk> {
     if (options.signal?.aborted) throw options.signal.reason;
     const existingSlot = options.sessionId
       ? this.#sessions.get(String(options.sessionId))
@@ -1483,6 +1496,8 @@ export class AgyWorkerPool {
     this.#locks.set(slot, lock);
     await previous;
     try {
+      if (previous || overlapped) await this.#opts.beforeQueuedTurn?.();
+      this.#opts.assertCurrent?.();
       yield* slot.streamTurn(options);
     } finally {
       release();

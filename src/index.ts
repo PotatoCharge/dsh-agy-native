@@ -21,6 +21,7 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
 
   let lastError: string | undefined;
   let lastTierName: string | undefined;
+  let accountLabel: string | undefined;
   let adapterHandle: AdapterRegistrationHandle | undefined;
   let disposed = false;
 
@@ -32,7 +33,7 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
         : cur.providerName;
     return {
       provider: initial.providerId,
-      displayName,
+      displayName: accountLabel ? `${displayName} · ${accountLabel}` : displayName,
       settingsNs,
       settingsPath: [],
       declared: false,
@@ -72,6 +73,7 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
     onTierUpdated: (tierName) => {
       if (disposed) return;
       lastTierName = tierName;
+      accountLabel = adapter.accountLabel;
       adapterHandle?.replace([initial.providerId]);
       directoryHandle.replace([makeDirectoryEntry(lastError)]);
     },

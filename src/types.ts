@@ -110,6 +110,8 @@ export interface PendingMcpToolCall {
 /** Adapter-private state persisted inside DSH's `ReplayEnvelope.response`. */
 export interface AgyReplayMetadata {
   version: 1;
+  /** Non-secret fingerprint of the CLI identity when account following is enabled. */
+  accountKey?: string;
   dshSessionId?: string;
   acpSessionId: string;
   rawModelId: string;
@@ -126,6 +128,7 @@ export interface ResolvedAgyAcpConfig {
   providerId: string;
   providerName: string;
   agyPath?: string;
+  followCliAccount?: boolean;
   workingDirectory?: string;
   /** @deprecated Session concurrency is no longer capped by the adapter. */
   poolSize?: number;
